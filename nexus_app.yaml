@@ -1,0 +1,203 @@
+---
+# Play 1: Install Java & prerequisites
+- name: Install Java and prerequisites
+  hosts: nexus
+  become: yes
+  vars_files:
+    - nexus_vars.yaml
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install Java 17
+      apt:
+        name: openjdk-17-jre-headless
+        state: present
+
+    - name: Install net-tools
+      apt:
+        name: net-tools
+        state: present
+
+    - name: Create Nexus group
+      group:
+        name: "{{ nexus_group }}"
+        state: present
+
+    - name: Create Nexus user
+      user:
+        name: "{{ nexus_user }}"
+        group: "{{ nexus_group }}"
+        home: "{{ nexus_install_dir }}"
+        shell: /bin/bash
+        system: yes
+        state: present
+
+
+# Play 2: Download and unpack Nexus
+- name: Download and unpack Nexus
+  hosts: nexus
+  become: yes
+  vars_files:
+    - nexus_vars.yaml
+
+  tasks:
+    - name: Check if Nexus already installed
+      stat:
+        path: "{{ nexus_install_dir }}/nexus-{{ nexus_version }}"
+      register: nexus_installed
+
+    - name: Create Nexus install directory
+      file:
+        path: "{{ nexus_install_dir }}"
+        state: directory
+        owner: "{{ nexus_user }}"
+        group: "{{ nexus_group }}"
+        mode: "0755"
+
+    - name: Download Nexus tarball
+      get_url:
+        url: "{{ nexus_download_url }}"
+        dest: /tmp/nexus.tar.gz
+        mode: "0644"
+      when: not nexus_installed.stat.exists
+
+    - name: Unpack Nexus tarball
+      unarchive:
+        src: /tmp/nexus.tar.gz
+        dest: "{{ nexus_install_dir }}"
+        remote_src: yes
+        owner: "{{ nexus_user }}"
+        group: "{{ nexus_group }}"
+      when: not nexus_installed.stat.exists
+      notify: Restart Nexus (script)
+
+    - name: Remove tarball
+      file:
+        path: /tmp/nexus.tar.gz
+        state: absent
+
+  handlers:
+    - name: Restart Nexus (script)
+      command: "{{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus restart"
+      become_user: "{{ nexus_user }}"
+      changed_when: false
+
+
+# Play 3: Configure nexus.rc
+- name: Configure nexus.rc
+  hosts: nexus
+  become: yes
+  vars_files:
+    - nexus_vars.yaml
+
+  tasks:
+    - name: Create nexus.rc
+      copy:
+        dest: "{{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus.rc"
+        content: |
+          run_as_user="{{ nexus_user }}"
+        owner: "{{ nexus_user }}"
+        group: "{{ nexus_group }}"
+        mode: "0644"
+      notify: Restart Nexus (script)
+
+  handlers:
+    - name: Restart Nexus (script)
+      command: "{{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus restart"
+      become_user: "{{ nexus_user }}"
+      changed_when: false
+
+
+# Play 4: Configure Nexus systemd service
+- name: Configure Nexus systemd service
+  hosts: nexus
+  become: yes
+  vars_files:
+    - nexus_vars.yaml
+
+  tasks:
+    - name: Create Nexus systemd service
+      copy:
+        dest: "/etc/systemd/system/{{ service_name }}.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Nexus Repository Manager
+          After=network.target
+
+          [Service]
+          Type=forking
+          User={{ nexus_user }}
+          Group={{ nexus_group }}
+          ExecStart={{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus start
+          ExecStop={{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus stop
+          Restart=on-failure
+          LimitNOFILE=65536
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart Nexus (systemd)
+
+    - name: Reload systemd
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable and start Nexus
+      systemd:
+        name: "{{ service_name }}"
+        enabled: yes
+        state: started
+
+    - name: Check Nexus status
+      command: systemctl is-active {{ service_name }}
+      register: nexus_status
+      changed_when: false
+
+    - debug:
+        msg: "Nexus service is {{ nexus_status.stdout }}"
+
+   # Force any notified restarts to happen now
+    - name: Flush handlers now
+      meta: flush_handlers
+
+    # - name: Ensure Ansible remote tmp exists for nexus user
+    #   ansible.builtin.file:
+    #     path: /opt/nexus/.ansible/tmp
+    #     state: directory
+    #     owner: "{{ nexus_user }}"
+    #     group: "{{ nexus_group }}"
+    #     mode: "0700"
+
+    - name: Wait for Nexus port to be listening
+      wait_for:
+        host: "127.0.0.1"
+        port: 8081
+        delay: 5
+        timeout: 180
+
+    - name: Wait for Nexus HTTP to respond
+      uri:
+        url: "http://127.0.0.1:8081/"
+        method: GET
+        status_code: [200, 401, 302]
+        return_content: no
+      register: nexus_http
+      retries: 30
+      delay: 5
+      until: nexus_http.status in [200, 401, 302]
+
+    - debug:
+        msg: "Nexus HTTP is responding with status {{ nexus_http.status }}"
+
+
+
+  handlers:
+    - name: Restart Nexus (systemd)
+      systemd:
+        name: "{{ service_name }}"
+        state: restarted
+

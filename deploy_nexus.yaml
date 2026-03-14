@@ -1,0 +1,170 @@
+---
+- name: Install java and net-tools
+  hosts: nexus
+  become: yes
+
+  vars_files:
+    nexus_vars.yaml
+
+  tasks:
+    - name: Update apt repo and cache
+      apt:
+        update_cache: yes
+        force_apt_get: yes
+        cache_valid_time: 3600
+
+    - name: Install Java 17
+      apt:
+        name: openjdk-17-jre-headless
+        state: present
+
+    - name: Install net-tools
+      apt:
+        name: net-tools
+        state: present
+
+    - name: Create Nexus group
+      group:
+        name: "{{ nexus_group }}"
+        state: present
+    
+    - name: Create Nexus user
+      user:
+        name: "{{ nexus_user }}"
+        group: "{{ nexus_group }}"
+        comment: "User for running Nexus"
+        create_home: yes
+        shell: /bin/bash
+        state: present
+
+# Play: Download and unpack Nexus installer
+- name: Download and unpack Nexus installer
+  hosts: nexus
+  become: yes
+
+  vars_files:
+    nexus_vars.yaml
+
+  # vars:
+    # nexus_version: "3.30.0-01"
+    # nexus_download_url: "https://download.sonatype.com/nexus/3/nexus-{{ nexus_version }}-linux-x86_64.tar.gz"
+    # nexus_install_dir: "/opt/nexus"
+
+  tasks:
+
+    - name: Check if this Nexus version is already installed
+      stat:
+       path: "{{ nexus_install_dir }}/nexus-{{ nexus_version }}"
+      register: nexus_version_dir_stat
+
+
+    - name: Create Nexus installation directory
+      file: 
+        path: "{{ nexus_install_dir }}"
+        state: directory
+        owner: "{{ nexus_user }}"
+        group: "{{ nexus_group }}"
+        mode: '0755'
+      
+
+
+    - name: Download Nexus tarball
+      get_url:
+        url: "{{ nexus_download_url }}"
+        dest: "/tmp/nexus.tar.gz"
+        mode: '0644'
+      when: not (nexus_version_dir_stat.stat.exists and nexus_version_dir_stat.stat.isdir)
+    
+
+
+
+    - name: Unpack Nexus tarball
+      unarchive:
+        src: "/tmp/nexus.tar.gz"
+        dest: "{{ nexus_install_dir }}"
+        remote_src: yes
+        owner: "{{ nexus_user }}"
+        group: "{{ nexus_group }}"
+        mode: '0755'
+      notify: Restart Nexus (script)
+      when: not (nexus_version_dir_stat.stat.exists and nexus_version_dir_stat.stat.isdir)
+
+    - name: Remove downloaded tarball
+      file:
+        path: /tmp/nexus.tar.gz
+        state: absent
+
+
+# Play: Configure Nexus runtime user in nexus.rc
+- name: Configure Nexus runtime user in nexus.rc
+  hosts: nexus
+  become: yes
+
+  vars_files:
+    nexus_vars.yaml
+
+  tasks:
+    - name: Set run_as_user for Nexus
+      lineinfile:
+        path: "{{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus.rc"
+        regexp: '^run_as_user='
+        line: "run_as_user={{ nexus_user }}"
+        create: no
+      notify: Restart Nexus
+
+
+# Play: Configure Nexus as a systemd service
+- name: Configure Nexus as a systemd service
+  hosts: nexus
+  become: yes
+
+  vars_files:
+    nexus_vars.yaml
+
+  tasks:
+    - name: Create systemd service for Nexus
+      copy:
+        dest: "/etc/systemd/system/{{ service_name }}.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Nexus Repository Manager
+          After=network.target
+
+          [Service]
+          Type=forking
+          User={{ nexus_user }}
+          Group={{ nexus_group }}
+          ExecStart={{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus start
+          ExecStop={{ nexus_install_dir }}/nexus-{{ nexus_version }}/bin/nexus stop
+          ExecReload=/bin/kill -HUP $MAINPID
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart Nexus
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable and start Nexus service
+      systemd:
+        name: "{{ service_name }}"
+        state: started
+        enabled: yes
+
+    - name: Check Nexus service status (active?)
+      command: "systemctl is-active {{ service_name }}"
+      register: nexus_status
+      changed_when: false
+
+    - name: Debug Nexus service status
+      debug:
+        msg: "Service {{ service_name }} is {{ nexus_status.stdout }}"
+
+  handlers:
+    - name: Restart Nexus
+      systemd:
+        name: "{{ service_name }}"
+        state: restarted
